@@ -63,7 +63,6 @@ private def snarkjsMinorVersion    : ℕ := 0
 private def snarkjsPatchVersion    : ℕ := 0
 
 -- WASM locals layout
-private def getWitnessFixedLocals : ℕ := 3  -- $i(0), $tmp(1), $idx(2)
 -- One extra i64 local above the shared scratch region holds the runtime
 -- `listGet` index (element subexpressions would clobber it inside the region).
 private def listGetIdxSlots : ℕ := 1
@@ -1240,12 +1239,9 @@ def compileModule (fieldPrime numInputs : ℕ) (inputNames : List String := []) 
   let signalBase := ((signalBaseRaw + bytesPerI64 - 1) / bytesPerI64) * bytesPerI64
   let signalBytes := n32 * bytesPerI32
   let startSignal := 1 + numInputs + witnessCount  -- signal 0 = constant 1, then inputs, then witnesses
-  -- Local index base for intermediates in getWitness: param $i(0), $tmp(1), $idx(2), $in_*(3..)
-  -- For multi-word, each input has nw limbs; locals are $in_{i}_{w}
-  -- Each intermediate uses nw consecutive locals
-  let intLocalBase := getWitnessFixedLocals + numInputs * nw
+  -- The parameterless witness function owns the locals for flattened products.
   let (numInt, intLocals, intCode) :=
-    discoverAndCompileIntermediates vm flatOps startSignal signalBase signalBytes nw intLocalBase
+    discoverAndCompileIntermediates vm flatOps startSignal signalBase signalBytes nw 0
   let totalSignals := startSignal + numInt
   -- Build witness output stores: write each 64-bit limb to signal memory.
   -- Witness values are in Montgomery form in locals; convert back to normal
@@ -1273,43 +1269,22 @@ def compileModule (fieldPrime numInputs : ℕ) (inputNames : List String := []) 
         [ i32.const (signalBase + signalIdx * signalBytes + w * bytesPerI64),
           local.get (tmpBase + w), .memStore .i64 0 alignmentI64 ]
       pushVal ++ convert ++ capture ++ storeAll
-  -- Build the compute function
-  let inputParams := (List.range numInputs) >>= fun i =>
-    (List.range nw).map fun w => (s!"$in_{i}_{w}", .i64)
+  -- Read the inputs set by the Circom ABI directly into their circuit-variable
+  -- locals. A WASM function parameter per limb exceeds engine limits on wide circuits.
+  let inputLoads : List Instr := (List.range numInputs) >>= fun i =>
+    let limbs := List.range nw
+    let load := limbs >>= fun w =>
+      [ i32.const (signalBase + (1 + numOutputs + i) * signalBytes + w * bytesPerI64),
+        .memLoad .i64 0 alignmentI64 ]
+    let toMont := if nw = 1 then [] else pushCoeff (montR2 fieldPrime nw) nw ++ [call "$fmul"]
+    load ++ toMont ++ (limbs.reverse.map fun w => local.set (i * nw + w))
   let computeFunc : Func := {
     name := "$compute"
-    params := inputParams
-    -- The tail of the scratch region is used by outputStores for the
-    -- from-Montgomery conversion of each witness before storing, and one
-    -- extra slot above it holds the runtime `listGet` index.
-    -- Declare locals up to the end of the shared scratch region plus the
-    -- index slot (scratchBase + scratchReserve nw + listGetIdxSlots),
-    -- minus the params (numInputs*nw).
-    locals := (List.replicate (finalVm.scratchBase + scratchReserve nw + listGetIdxSlots - numInputs*nw) ("", .i64)) ++ [("$idx", .i64)]
-    body := bodyCB.build ++ outputStores
+    -- Input locals start at zero, preserving VarMap's layout for witnesses,
+    -- scratch and the runtime listGet index.
+    locals := List.replicate (finalVm.scratchBase + scratchReserve nw + listGetIdxSlots) ("", .i64) ++ [("$idx", .i64)]
+    body := inputLoads ++ bodyCB.build ++ outputStores
   }
-  -- Build getWitness body
-  let gwInputLocals : List (String × ValType) :=
-    (List.range numInputs) >>= fun i =>
-      (List.range nw).map fun w => (s!"$in_{i}_{w}", ValType.i64)
-  -- Input loads: for each input i and limb w, read i64 from signal memory
-  -- (normal form), then convert to Montgomery form (montMul(x, R²) = x·R)
-  -- for the multi-word compute function.
-  let inputLoads : List Instr := (List.range numInputs) >>= fun i =>
-    -- Inputs sit after the outputs in the outputs-first signal layout.
-    let loadAll := (List.range nw) >>= fun w =>
-      [ i32.const (signalBase + (1 + numOutputs + i) * signalBytes + w * bytesPerI64),
-        .memLoad .i64 0 alignmentI64,
-        local.set (getWitnessFixedLocals + i * nw + w) ]
-    let convert := if nw = 1 then []
-      else ((List.range nw) >>= fun w => [ local.get (getWitnessFixedLocals + i * nw + w) ])
-           ++ pushCoeff (montR2 fieldPrime nw) nw ++ [call "$fmul"]
-    let capture := if nw = 1 then [] else (List.range nw).reverse.map fun w => local.set (getWitnessFixedLocals + i * nw + w)
-    loadAll ++ convert ++ capture
-  -- Input push: push all nw limbs per input
-  let inputPush : List Instr := (List.range numInputs) >>= fun i =>
-    (List.range nw) >>= fun w =>
-      [ local.get (getWitnessFixedLocals + i * nw + w) ]
   -- Tail: copy all n32 32-bit words of signal $i to SRWM[0..n32-1].
   let gwTail : List Instr := (List.range n32) >>= fun w =>
     [ i32.const (srwmBase + w * bytesPerI32),
@@ -1320,11 +1295,7 @@ def compileModule (fieldPrime numInputs : ℕ) (inputNames : List String := []) 
   -- Build the getWitness function body
   let gwBody : List Instr :=
     [ i32.const computedFlagAddr, i32.load 0, i32.eqz ]  -- check computed flag
-    ++ [ if_ none
-          (inputLoads ++ inputPush ++ [call "$compute"] ++ intCode
-           ++ [ i32.const signalBase, i32.const constSignalValue, i32.store 0,  -- signal 0 = constant 1
-                i32.const computedFlagAddr, i32.const computedFlagSet, i32.store 0 ])  -- set computed flag
-          [] ]
+    ++ [ if_ none [call "$witness"] [] ]
     ++ gwTail
   -- snarkjs ABI functions
   let abiFuncs : List Func := [
@@ -1408,8 +1379,6 @@ def compileModule (fieldPrime numInputs : ℕ) (inputNames : List String := []) 
     { name := "$getWitness"
       exportName := some "getWitness"
       params := [("$i", .i32)]
-      locals := [("$tmp", ValType.i32), ("$idx", ValType.i64)]
-        ++ gwInputLocals ++ intLocals
       body := gwBody },
     { name := "$getMessageChar"
       exportName := some "getMessageChar"
@@ -1440,20 +1409,12 @@ def compileModule (fieldPrime numInputs : ℕ) (inputNames : List String := []) 
   let signalInit : List ℕ := 1 :: (List.replicate (signalBytes - 1) 0)
   let memNeeded := signalBase + totalSignals * signalBytes
   let memPages := (memNeeded + wasmPageMask) / wasmPageSize  -- ceil division
-  -- The Circom 2 ABI's `witness()` takes no arguments (inputs live in memory
-  -- after setInputSignal); it runs the same compute path as getWitness's
-  -- recompute branch. (circom_runtime never calls it — generation is driven by
-  -- init + setInputSignal + getWitness — but keep the export ABI-correct.)
+  -- The two ABI entry points share one evaluation, with inputs in signal memory.
   let witnessFunc : Func := {
     name := "$witness"
     exportName := some "witness"
-    params := []
-    results := []
-    -- Keep the local layout identical to getWitness (which has the `$i` param
-    -- at index 0): a dummy slot at 0, then $tmp(1), $idx(2), inputs, ints —
-    -- inputLoads/inputPush index them via getWitnessFixedLocals.
-    locals := [("", ValType.i32), ("$tmp", ValType.i32), ("$idx", ValType.i64)] ++ gwInputLocals ++ intLocals
-    body := inputLoads ++ inputPush ++ [call "$compute"] ++ intCode
+    locals := intLocals
+    body := [call "$compute"] ++ intCode
       ++ [ i32.const signalBase, i32.const constSignalValue, i32.store 0,
            i32.const computedFlagAddr, i32.const computedFlagSet, i32.store 0 ]
   }

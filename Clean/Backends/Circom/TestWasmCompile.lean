@@ -305,6 +305,19 @@ def compileAndWitness (fieldPrime numInputs : ℕ) [Fact fieldPrime.Prime]
   IO.FS.writeBinFile (System.FilePath.mk path) wasm
   witnessFor path inputJson
 
+/-! ### Wide inputs can be read through the Circom ABI -/
+
+#eval! withTools ["snarkjs"] do
+  let n := 1001
+  let ops : List (Operation (F p1009)) :=
+    [.witness 1 (.ir [] (.lit #v[.expr (.add (.var ⟨0⟩) (.var ⟨n - 1⟩))]))]
+  let inputs := (["4"] ++ List.replicate (n - 2) "0" ++ ["9"])
+  let json := (Lean.Json.mkObj [("in", Lean.toJson inputs)]).compress
+  let wit ← compileAndWitness p1009 n [] [n] ops 1 "/tmp/clean_wide_inputs.wasm" json
+  unless wit == [1,13] ++ inputs.map String.toNat! do
+    throw <| IO.userError "wide circuit has an incorrect output or input signal"
+  IO.println "OK: outputs-first witness with 1001 inputs"
+
 /-! ### C1: `a·b === z` asserts keep R1CS signal numbering in sync with the witness -/
 
 #eval! withTools ["snarkjs"] do
