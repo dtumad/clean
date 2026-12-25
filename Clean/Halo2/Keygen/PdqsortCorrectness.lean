@@ -361,7 +361,7 @@ theorem HeapFrom.root_max
     (hheap : HeapFrom values bound 0) (hindex : index < bound) :
     values index ≤ values 0 := by
   induction index using Nat.strong_induction_on with
-  | h index inductionHypothesis =>
+  | ind index inductionHypothesis =>
       by_cases hzero : index = 0
       · subst index
         exact Nat.le_refl _
